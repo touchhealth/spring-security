@@ -26,10 +26,12 @@ import org.springframework.context.MessageSource;
 import org.springframework.context.MessageSourceAware;
 import org.springframework.context.support.MessageSourceAccessor;
 import org.springframework.security.core.Authentication;
+import org.springframework.security.core.AuthenticationException;
 import org.springframework.security.core.SpringSecurityMessageSource;
 import org.springframework.security.core.userdetails.ReactiveUserDetailsPasswordService;
 import org.springframework.security.core.userdetails.UserDetails;
 import org.springframework.security.core.userdetails.UserDetailsChecker;
+import org.springframework.security.core.userdetails.UsernameNotFoundException;
 import org.springframework.security.crypto.factory.PasswordEncoderFactories;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.util.Assert;
@@ -54,7 +56,11 @@ public abstract class AbstractUserDetailsReactiveAuthenticationManager
 
 	protected MessageSourceAccessor messages = SpringSecurityMessageSource.getAccessor();
 
+	static final String USER_NOT_FOUND_PASSWORD = "userNotFoundPassword";
+
 	private PasswordEncoder passwordEncoder = PasswordEncoderFactories.createDelegatingPasswordEncoder();
+
+	private volatile String userNotFoundEncodedPassword;
 
 	private ReactiveUserDetailsPasswordService userDetailsPasswordService;
 
@@ -96,14 +102,47 @@ public abstract class AbstractUserDetailsReactiveAuthenticationManager
 		String presentedPassword = (String) authentication.getCredentials();
 		// @formatter:off
 		return retrieveUser(username)
-				.doOnNext(this.preAuthenticationChecks::check)
+				.onErrorResume(UsernameNotFoundException.class, (ex) -> mitigateAgainstTimingAttack(presentedPassword))
+				.switchIfEmpty(Mono.defer(() -> mitigateAgainstTimingAttack(presentedPassword)))
+				.flatMap((userDetails) -> checkPreAuthentication(userDetails, presentedPassword))
 				.publishOn(this.scheduler)
-				.filter((userDetails) -> this.passwordEncoder.matches(presentedPassword, userDetails.getPassword()))
+				.filter((userDetails) -> presentedPassword != null
+						&& this.passwordEncoder.matches(presentedPassword, userDetails.getPassword()))
 				.switchIfEmpty(Mono.defer(() -> Mono.error(new BadCredentialsException("Invalid Credentials"))))
 				.flatMap((userDetails) -> upgradeEncodingIfNecessary(userDetails, presentedPassword))
 				.doOnNext(this.postAuthenticationChecks::check)
 				.map(this::createUsernamePasswordAuthenticationToken);
 		// @formatter:on
+	}
+
+	private Mono<UserDetails> checkPreAuthentication(UserDetails userDetails, String presentedPassword) {
+		try {
+			this.preAuthenticationChecks.check(userDetails);
+		}
+		catch (AuthenticationException ex) {
+			return Mono.fromRunnable(() -> {
+				if (presentedPassword != null) {
+					this.passwordEncoder.matches(presentedPassword, userDetails.getPassword());
+				}
+			}).subscribeOn(this.scheduler).then(Mono.error(ex));
+		}
+		return Mono.just(userDetails);
+	}
+
+	private Mono<UserDetails> mitigateAgainstTimingAttack(String presentedPassword) {
+		return Mono.fromRunnable(() -> {
+			if (presentedPassword != null) {
+				prepareTimingAttackProtection();
+				Assert.notNull(this.userNotFoundEncodedPassword, "userNotFoundEncodedPassword cannot be null");
+				this.passwordEncoder.matches(presentedPassword, this.userNotFoundEncodedPassword);
+			}
+		}).subscribeOn(this.scheduler).then(Mono.error(new BadCredentialsException("Invalid Credentials")));
+	}
+
+	private void prepareTimingAttackProtection() {
+		if (this.userNotFoundEncodedPassword == null) {
+			this.userNotFoundEncodedPassword = this.passwordEncoder.encode(USER_NOT_FOUND_PASSWORD);
+		}
 	}
 
 	private Mono<UserDetails> upgradeEncodingIfNecessary(UserDetails userDetails, String presentedPassword) {
@@ -129,6 +168,7 @@ public abstract class AbstractUserDetailsReactiveAuthenticationManager
 	public void setPasswordEncoder(PasswordEncoder passwordEncoder) {
 		Assert.notNull(passwordEncoder, "passwordEncoder cannot be null");
 		this.passwordEncoder = passwordEncoder;
+		this.userNotFoundEncodedPassword = null;
 	}
 
 	/**
